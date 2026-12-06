@@ -36,6 +36,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	frameGenerationAllowInMenus,
 	streamlineLogLevel,
 	sharpnessFSR,
+	fsrForceDX11,
+	fsrVersionIndex,
 	sharpnessEnabledDLSS,
 	sharpnessDLSS,
 	presetDLSS,
@@ -173,6 +175,12 @@ HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChainUpscaling(
 		pFeatureLevel,
 		ppImmediateContext);
 
+	if (SUCCEEDED(ret) && ppDevice && *ppDevice && ppImmediateContext && *ppImmediateContext) {
+		if (upscaling.HasUpscaleDX12Module() && !upscaling.d3d12SwapChainActive) {
+			upscaling.CreateHeadlessInterop(pAdapter, *ppDevice, *ppImmediateContext);
+		}
+	}
+
 	if (upscaling.IsBackendInitialized()) {
 		upscaling.UpgradeBackendInterface((void**)&(*ppDevice));
 		upscaling.UpgradeBackendInterface((void**)&(*ppSwapChain));
@@ -193,7 +201,7 @@ void Upscaling::DrawSettings()
 		T(TKEY("method_taa"), "TAA")
 	};
 
-	std::string fsrLabel = "AMD FSR 3.1";
+	std::string fsrLabel = fidelityFX.ShouldUseFSR4() ? "AMD FSR 4.1" : "AMD FSR 3.1";
 	upscaleModes.push_back(fsrLabel);
 
 	std::string dlssLabel = "NVIDIA DLSS";
@@ -278,6 +286,37 @@ void Upscaling::DrawSettings()
 
 		if (upscaleMethod == UpscaleMethod::kFSR) {
 			ImGui::SliderFloat(T(TKEY("sharpness"), "Sharpness"), &settings.sharpnessFSR, 0.0f, 1.0f, "%.1f");
+
+			if (HasUpscaleDX12Module() && HasD3D12Interop()) {
+				ImGui::Checkbox(T(TKEY("fsr_force_dx11"), "Force Legacy DX11 (FSR 3.1)"), &settings.fsrForceDX11);
+				if (auto _tt = Util::HoverTooltipWrapper()) {
+					ImGui::Text("%s", T(TKEY("fsr_force_dx11_tooltip"),
+										  "Bypasses the DX12 FSR 4.1.x interop path and uses the built-in DX11 FSR 3.1 upscaler."));
+				}
+
+				if (!settings.fsrForceDX11 && !fidelityFX.fsrVersionNames.empty()) {
+					std::vector<std::string> versionItems;
+					versionItems.push_back(T(TKEY("fsr_version_auto"), "Auto (Latest)"));
+					for (const auto& name : fidelityFX.fsrVersionNames)
+						versionItems.push_back(name);
+					std::vector<const char*> versionPtrs;
+					versionPtrs.reserve(versionItems.size());
+					for (const auto& s : versionItems)
+						versionPtrs.push_back(s.c_str());
+
+					if (settings.fsrVersionIndex >= static_cast<uint>(versionPtrs.size()))
+						settings.fsrVersionIndex = 0;
+
+					int verIdx = static_cast<int>(settings.fsrVersionIndex);
+					if (ImGui::Combo(T(TKEY("fsr_version"), "FSR Version"), &verIdx, versionPtrs.data(), static_cast<int>(versionPtrs.size()))) {
+						settings.fsrVersionIndex = static_cast<uint>(verIdx);
+					}
+				}
+			}
+
+			if (!fidelityFX.activeFsrVersionName.empty()) {
+				ImGui::TextDisabled("%s: %s", T(TKEY("fsr_active_backend"), "Active Backend"), fidelityFX.activeFsrVersionName.c_str());
+			}
 		} else if (upscaleMethod == UpscaleMethod::kDLSS) {
 			ImGui::Checkbox(T(TKEY("enable_sharpening"), "Enable Sharpening"), &settings.sharpnessEnabledDLSS);
 			if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -786,12 +825,19 @@ void Upscaling::CheckResources(UpscaleMethod a_upscalemethod)
 {
 	static auto previousUpscaleMode = UpscaleMethod::kTAA;
 	static bool previousFrameGenMode = false;
+	static uint previousQualityMode = settings.qualityMode;
+	static bool previousFsrForceDX11 = settings.fsrForceDX11;
+	static uint previousFsrVersionIndex = settings.fsrVersionIndex;
 
 	bool frameGenModeCurrent = (settings.frameGenerationMode && d3d12SwapChainActive);
 	bool frameGenModeChanged = frameGenModeCurrent != previousFrameGenMode;
 	bool upscaleModeChanged = (previousUpscaleMode != a_upscalemethod);
+	bool fsrConfigChanged = (a_upscalemethod == UpscaleMethod::kFSR) &&
+	                        (previousQualityMode != settings.qualityMode ||
+	                         previousFsrForceDX11 != settings.fsrForceDX11 ||
+	                         previousFsrVersionIndex != settings.fsrVersionIndex);
 
-	if (upscaleModeChanged || frameGenModeChanged) {
+	if (upscaleModeChanged || frameGenModeChanged || fsrConfigChanged) {
 		logger::debug("[Upscaling] Resource change detected - Upscale: {} ({}) -> {} ({}), FrameGen: {} -> {} (d3d12Active={})",
 			static_cast<int>(previousUpscaleMode), magic_enum::enum_name(previousUpscaleMode), static_cast<int>(a_upscalemethod), magic_enum::enum_name(a_upscalemethod), previousFrameGenMode, frameGenModeCurrent, d3d12SwapChainActive);
 
@@ -806,8 +852,14 @@ void Upscaling::CheckResources(UpscaleMethod a_upscalemethod)
 				else if (previousUpscaleMode == UpscaleMethod::kFSR)
 					fidelityFX.DestroyFSRResources();
 			}
-			if (a_upscalemethod == UpscaleMethod::kFSR)
+			if (a_upscalemethod == UpscaleMethod::kFSR) {
+				encodeTexturesCS[(uint)UpscaleMethod::kFSR] = nullptr;
 				fidelityFX.CreateFSRResources();
+			}
+		} else if (fsrConfigChanged) {
+			fidelityFX.DestroyFSRResources();
+			encodeTexturesCS[(uint)UpscaleMethod::kFSR] = nullptr;
+			fidelityFX.CreateFSRResources();
 		}
 
 		// Create new upscaling method resources
@@ -818,6 +870,9 @@ void Upscaling::CheckResources(UpscaleMethod a_upscalemethod)
 		// Update tracking for next call
 		previousUpscaleMode = a_upscalemethod;
 		previousFrameGenMode = (settings.frameGenerationMode && d3d12SwapChainActive);
+		previousQualityMode = settings.qualityMode;
+		previousFsrForceDX11 = settings.fsrForceDX11;
+		previousFsrVersionIndex = settings.fsrVersionIndex;
 		previousUpscalingWasActive = a_upscalemethod == UpscaleMethod::kDLSS || a_upscalemethod == UpscaleMethod::kFSR;
 	}
 }
@@ -839,6 +894,9 @@ ID3D11ComputeShader* Upscaling::GetEncodeTexturesCS()
 			break;
 		case UpscaleMethod::kFSR:
 			defines.push_back({ "FSR", "" });
+			if (fidelityFX.GetFSR4DepthUAV() != nullptr) {
+				defines.push_back({ "DEPTH_OUTPUT", "" });
+			}
 			break;
 		default:
 			// No define for NONE or TAA
@@ -1405,7 +1463,17 @@ bool Upscaling::HasFrameGenModule() const
 	return fidelityFX.featureFSR3FG;
 }
 
-// Proxy interface methods
+bool Upscaling::HasUpscaleDX12Module() const
+{
+	return fidelityFX.featureFSR4;
+}
+
+bool Upscaling::HasD3D12Interop() const
+{
+	return dx12SwapChain.HasD3D12Interop();
+}
+
+// Proxy & interop interface methods
 void Upscaling::SetProxyD3D11Device(ID3D11Device* device)
 {
 	dx12SwapChain.SetD3D11Device(device);
@@ -1424,6 +1492,11 @@ void Upscaling::CreateProxySwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC
 void Upscaling::CreateProxyInterop()
 {
 	dx12SwapChain.CreateInterop();
+}
+
+bool Upscaling::CreateHeadlessInterop(IDXGIAdapter* adapter, ID3D11Device* device, ID3D11DeviceContext* context)
+{
+	return dx12SwapChain.CreateHeadlessInterop(adapter, device, context);
 }
 
 IDXGISwapChain* Upscaling::GetProxySwapChain()
@@ -1477,11 +1550,12 @@ void Upscaling::Upscale()
 		context->CSSetConstantBuffers(0, 1, &upscalingBuffer);
 
 		// u2 (MotionVectorOutput): DLSS only — 5x5 dilated MVec for ghosting reduction.
+		// u3 (DepthOutput): DX12 FSR 4.x only — typed R32_FLOAT depth for cross-API sharing.
 		ID3D11UnorderedAccessView* uavs[4] = {
 			reactiveMaskTexture->uav.get(),
 			transparencyCompositionMaskTexture->uav.get(),
 			(upscaleMethod == UpscaleMethod::kDLSS) ? motionVectorCopyTexture->uav.get() : nullptr,
-			nullptr
+			(upscaleMethod == UpscaleMethod::kFSR) ? fidelityFX.GetFSR4DepthUAV() : nullptr
 		};
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
 

@@ -26,6 +26,12 @@ void DX12SwapChain::CreateD3D12Device(IDXGIAdapter* a_adapter)
 		DX::ThrowIfFailed(d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, commandAllocators[i].get(), nullptr, IID_PPV_ARGS(&commandLists[i])));
 		commandLists[i]->Close();
 	}
+
+	for (UINT i = 0; i < kMaxUpscaleInFlight; i++) {
+		DX::ThrowIfFailed(d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&upscaleCommandAllocators[i])));
+		DX::ThrowIfFailed(d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, upscaleCommandAllocators[i].get(), nullptr, IID_PPV_ARGS(&upscaleCommandLists[i])));
+		upscaleCommandLists[i]->Close();
+	}
 }
 
 void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC a_swapChainDesc)
@@ -98,17 +104,155 @@ void DX12SwapChain::CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC 
 	fidelityFX.SetupFrameGeneration();
 }
 
-void DX12SwapChain::CreateInterop()
+void DX12SwapChain::CreateSharedFence()
 {
-	HANDLE sharedFenceHandle;
+	if (d3d12Fence && d3d11Fence)
+		return;
+
+	HANDLE sharedFenceHandle = nullptr;
 	DX::ThrowIfFailed(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&d3d12Fence)));
 	DX::ThrowIfFailed(d3d12Device->CreateSharedHandle(d3d12Fence.get(), nullptr, GENERIC_ALL, nullptr, &sharedFenceHandle));
-	DX::ThrowIfFailed(d3d11Device->OpenSharedFence(sharedFenceHandle, IID_PPV_ARGS(&d3d11Fence)));
+	HRESULT hr = d3d11Device->OpenSharedFence(sharedFenceHandle, IID_PPV_ARGS(&d3d11Fence));
 	CloseHandle(sharedFenceHandle);
+	DX::ThrowIfFailed(hr);
+}
+
+void DX12SwapChain::CreateInterop()
+{
+	CreateSharedFence();
 
 	swapChainProxy = new DXGISwapChainProxy(swapChain);
 
 	RecreateWrappedResources(swapChainDesc);
+}
+
+bool DX12SwapChain::CreateHeadlessInterop(IDXGIAdapter* a_adapter, ID3D11Device* a_d3d11Device, ID3D11DeviceContext* a_d3d11Context)
+{
+	if (HasD3D12Interop())
+		return true;
+
+	if (!a_adapter || !a_d3d11Device || !a_d3d11Context)
+		return false;
+
+	if (FAILED(a_d3d11Device->QueryInterface(IID_PPV_ARGS(d3d11Device.put())))) {
+		logger::warn("[DX12Interop] Headless interop aborted: ID3D11Device5 unavailable");
+		return false;
+	}
+	if (FAILED(a_d3d11Context->QueryInterface(IID_PPV_ARGS(d3d11Context.put())))) {
+		logger::warn("[DX12Interop] Headless interop aborted: ID3D11DeviceContext4 unavailable");
+		d3d11Device = nullptr;
+		return false;
+	}
+
+	if (FAILED(D3D12CreateDevice(a_adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(d3d12Device.put())))) {
+		logger::warn("[DX12Interop] Headless interop aborted: D3D12CreateDevice failed");
+		d3d11Context = nullptr;
+		d3d11Device = nullptr;
+		return false;
+	}
+
+	D3D12_COMMAND_QUEUE_DESC queueDesc = {};
+	queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+	queueDesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+	queueDesc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+	queueDesc.NodeMask = 0;
+
+	if (FAILED(d3d12Device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(commandQueue.put())))) {
+		logger::warn("[DX12Interop] Headless interop aborted: CreateCommandQueue failed");
+		d3d12Device = nullptr;
+		d3d11Context = nullptr;
+		d3d11Device = nullptr;
+		return false;
+	}
+
+	for (UINT i = 0; i < kMaxUpscaleInFlight; i++) {
+		if (FAILED(d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(upscaleCommandAllocators[i].put()))) ||
+			FAILED(d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, upscaleCommandAllocators[i].get(), nullptr, IID_PPV_ARGS(upscaleCommandLists[i].put())))) {
+			logger::warn("[DX12Interop] Headless interop aborted: failed to create upscale command list slot {}", i);
+			for (UINT j = 0; j < kMaxUpscaleInFlight; j++) {
+				upscaleCommandLists[j] = nullptr;
+				upscaleCommandAllocators[j] = nullptr;
+			}
+			commandQueue = nullptr;
+			d3d12Device = nullptr;
+			d3d11Context = nullptr;
+			d3d11Device = nullptr;
+			return false;
+		}
+		upscaleCommandLists[i]->Close();
+	}
+
+	HANDLE sharedFenceHandle = nullptr;
+	if (FAILED(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(d3d12Fence.put()))) ||
+		FAILED(d3d12Device->CreateSharedHandle(d3d12Fence.get(), nullptr, GENERIC_ALL, nullptr, &sharedFenceHandle)) ||
+		FAILED(d3d11Device->OpenSharedFence(sharedFenceHandle, IID_PPV_ARGS(d3d11Fence.put())))) {
+		if (sharedFenceHandle)
+			CloseHandle(sharedFenceHandle);
+		logger::warn("[DX12Interop] Headless interop aborted: shared fence creation failed");
+		d3d11Fence = nullptr;
+		d3d12Fence = nullptr;
+		for (UINT j = 0; j < kMaxUpscaleInFlight; j++) {
+			upscaleCommandLists[j] = nullptr;
+			upscaleCommandAllocators[j] = nullptr;
+		}
+		commandQueue = nullptr;
+		d3d12Device = nullptr;
+		d3d11Context = nullptr;
+		d3d11Device = nullptr;
+		return false;
+	}
+	CloseHandle(sharedFenceHandle);
+
+	logger::info("[DX12Interop] Headless D3D12 interop initialized successfully");
+	return true;
+}
+
+bool DX12SwapChain::HasD3D12Interop() const
+{
+	return d3d12Device && commandQueue && d3d11Device && d3d11Context && d3d11Fence && d3d12Fence && upscaleCommandLists[0];
+}
+
+ID3D12GraphicsCommandList* DX12SwapChain::BeginUpscaleCommandList()
+{
+	fenceValue++;
+	DX::ThrowIfFailed(d3d11Context->Signal(d3d11Fence.get(), fenceValue));
+	DX::ThrowIfFailed(commandQueue->Wait(d3d12Fence.get(), fenceValue));
+
+	if (upscaleFenceValues[upscaleSlot] && d3d12Fence->GetCompletedValue() < upscaleFenceValues[upscaleSlot]) {
+		DX::ThrowIfFailed(d3d12Fence->SetEventOnCompletion(upscaleFenceValues[upscaleSlot], nullptr));
+	}
+
+	DX::ThrowIfFailed(upscaleCommandAllocators[upscaleSlot]->Reset());
+	DX::ThrowIfFailed(upscaleCommandLists[upscaleSlot]->Reset(upscaleCommandAllocators[upscaleSlot].get(), nullptr));
+	return upscaleCommandLists[upscaleSlot].get();
+}
+
+void DX12SwapChain::EndUpscaleCommandList()
+{
+	DX::ThrowIfFailed(upscaleCommandLists[upscaleSlot]->Close());
+	ID3D12CommandList* commandListsToExecute[] = { upscaleCommandLists[upscaleSlot].get() };
+	commandQueue->ExecuteCommandLists(1, commandListsToExecute);
+
+	fenceValue++;
+	DX::ThrowIfFailed(commandQueue->Signal(d3d12Fence.get(), fenceValue));
+	upscaleFenceValues[upscaleSlot] = fenceValue;
+	DX::ThrowIfFailed(d3d11Context->Wait(d3d11Fence.get(), fenceValue));
+
+	upscaleSlot = (upscaleSlot + 1) % kMaxUpscaleInFlight;
+}
+
+void DX12SwapChain::WaitForUpscaleIdle()
+{
+	if (!d3d12Fence || !commandQueue)
+		return;
+
+	UINT64 maxPending = 0;
+	for (UINT i = 0; i < kMaxUpscaleInFlight; i++)
+		maxPending = (std::max)(maxPending, upscaleFenceValues[i]);
+
+	if (maxPending && d3d12Fence->GetCompletedValue() < maxPending) {
+		DX::ThrowIfFailed(d3d12Fence->SetEventOnCompletion(maxPending, nullptr));
+	}
 }
 
 void DX12SwapChain::RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc)

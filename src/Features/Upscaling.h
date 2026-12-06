@@ -59,6 +59,8 @@ public:
 		bool frameGenerationAllowInMenus = false;
 		uint streamlineLogLevel = 0;  // 0=Off, 1=Default, 2=Verbose
 		float sharpnessFSR = 0.0f;
+		bool fsrForceDX11 = false;
+		uint fsrVersionIndex = 0;  // 0 = Auto (Latest), 1+ = 1-based index into FidelityFX::fsrVersionIds
 		bool sharpnessEnabledDLSS = false;
 		float sharpnessDLSS = 0.0f;
 		uint presetDLSS = 0;  // 0=Default, 1=J, 2=K, 3=L, 4=M
@@ -221,12 +223,15 @@ public:
 
 	// Module availability methods
 	bool HasFrameGenModule() const;
+	bool HasUpscaleDX12Module() const;
+	bool HasD3D12Interop() const;
 
-	// Proxy interface methods
+	// Proxy & interop interface methods
 	void SetProxyD3D11Device(ID3D11Device* device);
 	void SetProxyD3D11DeviceContext(ID3D11DeviceContext* context);
 	void CreateProxySwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc);
 	void CreateProxyInterop();
+	bool CreateHeadlessInterop(IDXGIAdapter* adapter, ID3D11Device* device, ID3D11DeviceContext* context);
 	IDXGISwapChain* GetProxySwapChain();
 
 	using BlurResources = DX12SwapChain::BlurResources;

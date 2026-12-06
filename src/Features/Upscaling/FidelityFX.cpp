@@ -10,14 +10,46 @@
 
 ffxFunctions ffxModule;
 
+// Route ffx_api C++ header calls to the dynamically loaded loader DLL.
+extern "C" {
+FFX_API_ENTRY ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc, const ffxAllocationCallbacks* memCb)
+{
+	return ffxModule.CreateContext ? ffxModule.CreateContext(context, desc, memCb) : FFX_API_RETURN_NO_PROVIDER;
+}
+
+FFX_API_ENTRY ffxReturnCode_t ffxDestroyContext(ffxContext* context, const ffxAllocationCallbacks* memCb)
+{
+	return ffxModule.DestroyContext ? ffxModule.DestroyContext(context, memCb) : FFX_API_RETURN_NO_PROVIDER;
+}
+
+FFX_API_ENTRY ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc)
+{
+	return ffxModule.Configure ? ffxModule.Configure(context, desc) : FFX_API_RETURN_NO_PROVIDER;
+}
+
+FFX_API_ENTRY ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc)
+{
+	return ffxModule.Query ? ffxModule.Query(context, desc) : FFX_API_RETURN_NO_PROVIDER;
+}
+
+FFX_API_ENTRY ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc)
+{
+	return ffxModule.Dispatch ? ffxModule.Dispatch(context, desc) : FFX_API_RETURN_NO_PROVIDER;
+}
+}
+
 std::vector<std::pair<std::string, std::string>> FidelityFX::dllVersions = {};
 
 void FidelityFX::LoadFFX()
 {
-	// Load uframe generation DLL and its function pointers
+	// Load frame generation and upscaler DLLs from plugin directory
 	std::wstring framegenDllName = L"amd_fidelityfx_framegeneration_dx12.dll";
 	std::wstring framegenPath = std::wstring(FidelityFX::PluginDir) + L"\\" + framegenDllName;
-	featureFSR3FG = LoadLibrary(framegenPath.c_str());
+	featureFSR3FG = LoadLibrary(framegenPath.c_str()) != nullptr;
+
+	std::wstring upscalerDllName = L"amd_fidelityfx_upscaler_dx12.dll";
+	std::wstring upscalerPath = std::wstring(FidelityFX::PluginDir) + L"\\" + upscalerDllName;
+	featureFSR4 = LoadLibrary(upscalerPath.c_str()) != nullptr;
 
 	// Load loader DLL from plugin directory
 	std::wstring loaderDllName = L"amd_fidelityfx_loader_dx12.dll";
@@ -40,6 +72,12 @@ void FidelityFX::LoadFFX()
 			logger::info("[FidelityFX] Frame generation DLL found and available");
 		} else {
 			logger::warn("[FidelityFX] Frame generation DLL not found - FSR3 frame generation disabled");
+		}
+
+		if (featureFSR4) {
+			logger::info("[FidelityFX] Upscaler DLL found and available for DX12 FSR 4.x");
+		} else {
+			logger::warn("[FidelityFX] Upscaler DLL not found - falling back to DX11 FSR 3.1");
 		}
 	} else {
 		logger::error("[FidelityFX] Failed to load {} from plugin directory",
@@ -240,12 +278,166 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	isFrameGenActive = a_useFrameGeneration;
 }
 
+void FidelityFX::QueryUpscaleVersions()
+{
+	if (fsrVersionsQueried || !module || !featureFSR4)
+		return;
+
+	auto& swapChain = globals::features::upscaling.dx12SwapChain;
+	if (!swapChain.HasD3D12Interop())
+		return;
+
+	fsrVersionsQueried = true;
+	fsrVersionIds.clear();
+	fsrVersionNames.clear();
+
+	ffx::QueryDescGetVersions versionQuery{};
+	versionQuery.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+	versionQuery.device = swapChain.d3d12Device.get();
+
+	uint64_t versionCount = 0;
+	versionQuery.outputCount = &versionCount;
+	if (ffx::Query(versionQuery) != ffx::ReturnCode::Ok || versionCount == 0) {
+		logger::warn("[FidelityFX] QueryDescGetVersions failed or returned 0 DX12 upscale providers");
+		return;
+	}
+
+	fsrVersionIds.resize(versionCount);
+	std::vector<const char*> queriedNames(versionCount, nullptr);
+	versionQuery.versionIds = fsrVersionIds.data();
+	versionQuery.versionNames = queriedNames.data();
+	if (ffx::Query(versionQuery) != ffx::ReturnCode::Ok) {
+		logger::warn("[FidelityFX] QueryDescGetVersions failed while reading provider names");
+		fsrVersionIds.clear();
+		return;
+	}
+
+	for (uint64_t i = 0; i < versionCount; i++) {
+		std::string name = queriedNames[i] ? queriedNames[i] : "Unknown";
+		fsrVersionNames.push_back(name);
+		logger::info("[FidelityFX] Available DX12 FSR provider [{}]: {} (id=0x{:X})", i, name, fsrVersionIds[i]);
+	}
+}
+
+bool FidelityFX::ShouldUseFSR4() const
+{
+	auto& upscaling = globals::features::upscaling;
+	return featureFSR4 && module && upscaling.dx12SwapChain.HasD3D12Interop() && !upscaling.settings.fsrForceDX11;
+}
+
+ID3D11UnorderedAccessView* FidelityFX::GetFSR4DepthUAV() const
+{
+	return (isFSR4Active && fsrDepthShared12) ? fsrDepthShared12->uav : nullptr;
+}
+
 void FidelityFX::CreateFSRResources()
 {
 	// Prevent multiple allocations
-	if (fsrScratchBuffer) {
+	if (isFSR4Active || fsrScratchBuffer) {
 		logger::warn("[FidelityFX] FSR resources already created, skipping allocation");
 		return;
+	}
+
+	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	auto renderSize = Util::ConvertToDynamic(screenSize);
+
+	uint32_t displayWidth = (uint32_t)screenSize.x;
+	uint32_t displayHeight = (uint32_t)screenSize.y;
+	uint32_t renderWidth = (uint32_t)renderSize.x;
+	uint32_t renderHeight = (uint32_t)renderSize.y;
+
+	auto renderer = globals::game::renderer;
+	auto& upscaling = globals::features::upscaling;
+	auto& swapChain = upscaling.dx12SwapChain;
+
+	if (ShouldUseFSR4()) {
+		QueryUpscaleVersions();
+
+		auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		auto& motionVector = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
+
+		if (main.texture && motionVector.texture) {
+			ffx::CreateContextDescUpscale createFsr{};
+			createFsr.maxRenderSize = { renderWidth, renderHeight };
+			createFsr.maxUpscaleSize = { displayWidth, displayHeight };
+			// FSR upscales kMAIN before the tonemap, so its input is HDR radiance whatever the display mode
+			createFsr.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
+			createFsr.fpMessage = nullptr;
+
+			ffx::CreateBackendDX12Desc backendDesc{};
+			backendDesc.device = swapChain.d3d12Device.get();
+
+			ffx::CreateContextDescUpscaleVersion headerVersion{};
+			headerVersion.version = FFX_UPSCALER_VERSION;
+
+			ffx::ReturnCode rc = ffx::ReturnCode::Error;
+			const uint32_t verIdx = upscaling.settings.fsrVersionIndex;
+			if (verIdx > 0 && static_cast<size_t>(verIdx - 1) < fsrVersionIds.size()) {
+				ffx::CreateContextDescOverrideVersion versionOverride{};
+				versionOverride.versionId = fsrVersionIds[verIdx - 1];
+				rc = ffx::CreateContext(fsr4Context, nullptr, createFsr, backendDesc, headerVersion, versionOverride);
+			} else {
+				rc = ffx::CreateContext(fsr4Context, nullptr, createFsr, backendDesc, headerVersion);
+			}
+
+			if (rc == ffx::ReturnCode::Ok) {
+				try {
+					auto makeSharedTexDesc = [](ID3D11Texture2D* src, UINT bindFlags, DXGI_FORMAT overrideFmt = DXGI_FORMAT_UNKNOWN) {
+						D3D11_TEXTURE2D_DESC desc{};
+						src->GetDesc(&desc);
+						desc.MipLevels = 1;
+						desc.ArraySize = 1;
+						desc.SampleDesc.Count = 1;
+						desc.SampleDesc.Quality = 0;
+						desc.Usage = D3D11_USAGE_DEFAULT;
+						desc.CPUAccessFlags = 0;
+						desc.MiscFlags = 0;
+						desc.BindFlags = bindFlags;
+						if (overrideFmt != DXGI_FORMAT_UNKNOWN)
+							desc.Format = overrideFmt;
+						return desc;
+					};
+
+					auto d3d11Dev = swapChain.d3d11Device.get();
+					auto d3d12Dev = swapChain.d3d12Device.get();
+
+					auto colorDesc = makeSharedTexDesc(REX::W32::AsReal(main.texture), D3D11_BIND_SHADER_RESOURCE);
+					auto outputDesc = makeSharedTexDesc(REX::W32::AsReal(main.texture), D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+					auto depthDesc = makeSharedTexDesc(REX::W32::AsReal(main.texture), D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, DXGI_FORMAT_R32_FLOAT);
+					auto mvDesc = makeSharedTexDesc(REX::W32::AsReal(motionVector.texture), D3D11_BIND_SHADER_RESOURCE);
+					auto maskDesc = makeSharedTexDesc(REX::W32::AsReal(main.texture), D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_R8_UNORM);
+
+					fsrColorShared12 = new WrappedResource(colorDesc, d3d11Dev, d3d12Dev);
+					fsrOutputShared12 = new WrappedResource(outputDesc, d3d11Dev, d3d12Dev);
+					fsrDepthShared12 = new WrappedResource(depthDesc, d3d11Dev, d3d12Dev);
+					fsrMotionVectorsShared12 = new WrappedResource(mvDesc, d3d11Dev, d3d12Dev);
+					fsrReactiveShared12 = new WrappedResource(maskDesc, d3d11Dev, d3d12Dev);
+					fsrTransparencyShared12 = new WrappedResource(maskDesc, d3d11Dev, d3d12Dev);
+
+					isFSR4Active = true;
+					activeFsrVersionName = "DX12";
+
+					ffx::InitHelper<ffxQueryGetProviderVersion> providerQuery{};
+					if (ffx::Query(fsr4Context, providerQuery) == ffx::ReturnCode::Ok && providerQuery.versionName) {
+						activeFsrVersionName = providerQuery.versionName;
+						logger::info("[FidelityFX] Created DX12 FSR context: active version={} (id=0x{:X}, Display: {}x{}, Render: {}x{})",
+							activeFsrVersionName, providerQuery.versionId, displayWidth, displayHeight, renderWidth, renderHeight);
+					} else {
+						logger::info("[FidelityFX] Created DX12 FSR context (Display: {}x{}, Render: {}x{})",
+							displayWidth, displayHeight, renderWidth, renderHeight);
+					}
+					return;
+				} catch (const std::exception& e) {
+					logger::warn("[FidelityFX] Failed to create shared textures for DX12 FSR ({}), falling back to DX11 FSR 3.1", e.what());
+				} catch (...) {
+					logger::warn("[FidelityFX] Failed to create shared textures for DX12 FSR, falling back to DX11 FSR 3.1");
+				}
+				DestroyFSRResources();
+			} else {
+				logger::warn("[FidelityFX] ffx::CreateContext(UPSCALE) failed with code {}, falling back to DX11 FSR 3.1", static_cast<uint32_t>(rc));
+				fsr4Context = {};
+			}
+		}
 	}
 
 	auto fsrDevice = ffxGetDeviceDX11_Fsr31(globals::d3d::device);
@@ -267,14 +459,6 @@ void FidelityFX::CreateFSRResources()
 		return;
 	}
 
-	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
-	auto renderSize = Util::ConvertToDynamic(screenSize);
-
-	uint32_t displayWidth = (uint32_t)screenSize.x;
-	uint32_t displayHeight = (uint32_t)screenSize.y;
-	uint32_t renderWidth = (uint32_t)renderSize.x;
-	uint32_t renderHeight = (uint32_t)renderSize.y;
-
 	FfxFsr3ContextDescription contextDescription;
 	contextDescription.maxRenderSize.width = renderWidth;
 	contextDescription.maxRenderSize.height = renderHeight;
@@ -293,12 +477,34 @@ void FidelityFX::CreateFSRResources()
 		fsrScratchBuffer = nullptr;
 		return;
 	}
-	logger::info("[FidelityFX] Created FSR3 context (Display: {}x{}, Render: {}x{})",
+	activeFsrVersionName = "3.1 (DX11)";
+	logger::info("[FidelityFX] Created FSR3 DX11 context (Display: {}x{}, Render: {}x{})",
 		displayWidth, displayHeight, renderWidth, renderHeight);
 }
 
 void FidelityFX::DestroyFSRResources()
 {
+	if (fsr4Context) {
+		globals::features::upscaling.dx12SwapChain.WaitForUpscaleIdle();
+		if (ffx::DestroyContext(fsr4Context) != ffx::ReturnCode::Ok)
+			logger::critical("[FidelityFX] Failed to destroy DX12 FSR context!");
+		fsr4Context = {};
+	}
+
+	delete fsrColorShared12;
+	fsrColorShared12 = nullptr;
+	delete fsrOutputShared12;
+	fsrOutputShared12 = nullptr;
+	delete fsrDepthShared12;
+	fsrDepthShared12 = nullptr;
+	delete fsrMotionVectorsShared12;
+	fsrMotionVectorsShared12 = nullptr;
+	delete fsrReactiveShared12;
+	fsrReactiveShared12 = nullptr;
+	delete fsrTransparencyShared12;
+	fsrTransparencyShared12 = nullptr;
+	isFSR4Active = false;
+
 	if (fsrScratchBuffer && ffxFsr3ContextDestroy(&fsrContext[0]) != FFX_OK)
 		logger::critical("[FidelityFX] Failed to destroy FSR3 context!");
 
@@ -307,6 +513,8 @@ void FidelityFX::DestroyFSRResources()
 		free(fsrScratchBuffer);
 		fsrScratchBuffer = nullptr;
 	}
+
+	activeFsrVersionName.clear();
 
 	// Reset crash logging flag when resources are destroyed
 	fsrDispatchCrashLogged.Reset();
@@ -330,18 +538,86 @@ FfxResource ffxGetResource(ID3D11Resource* dx11Resource,
 	return resource;
 }
 
+static void DispatchFSR3DX11(FfxFsr3Context* fsrContext, const FfxFsr3DispatchUpscaleDescription* dispatchParameters, Util::OnceFlag& crashFlag)
+{
+	__try {
+		if (ffxFsr3ContextDispatchUpscale(fsrContext, dispatchParameters) != FFX_OK)
+			logger::critical("[FidelityFX] Failed to dispatch upscaling!");
+	} __except (EXCEPTION_EXECUTE_HANDLER) {
+		if (crashFlag.First())
+			logger::critical("[FidelityFX] FSR3 dispatch crashed - this may be caused by RenderDoc capture interfering with FSR operations. Try disabling RenderDoc capture.");
+	}
+}
+
 void FidelityFX::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors, float a_sharpness)
 {
 	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
 	auto state = globals::state;
-	auto& depthTexture = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 
 	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
 	auto renderSize = Util::ConvertToDynamic(screenSize);
 
 	auto& upscaling = globals::features::upscaling;
 	auto jitter = upscaling.jitter;
+
+	if (isFSR4Active && upscaling.dx12SwapChain.HasD3D12Interop() && fsrColorShared12 && fsrOutputShared12 && fsrDepthShared12 && fsrMotionVectorsShared12 && fsrReactiveShared12 && fsrTransparencyShared12) {
+		if (state->frameAnnotations)
+			state->BeginPerfEvent("FSR4 DX12 Dispatch");
+
+		context->CopyResource(fsrColorShared12->resource11, a_upscalingTexture);
+		context->CopyResource(fsrMotionVectorsShared12->resource11, a_motionVectors);
+		if (a_reactiveMask)
+			context->CopyResource(fsrReactiveShared12->resource11, a_reactiveMask);
+		if (a_transparencyCompositionMask)
+			context->CopyResource(fsrTransparencyShared12->resource11, a_transparencyCompositionMask);
+
+		auto* cmdList = upscaling.dx12SwapChain.BeginUpscaleCommandList();
+
+		ffx::DispatchDescUpscale dispatchDesc{};
+		dispatchDesc.commandList = cmdList;
+		dispatchDesc.color = ffxApiGetResourceDX12(fsrColorShared12->resource.get(), FFX_API_RESOURCE_STATE_COMMON);
+		dispatchDesc.depth = ffxApiGetResourceDX12(fsrDepthShared12->resource.get(), FFX_API_RESOURCE_STATE_COMMON);
+		dispatchDesc.motionVectors = ffxApiGetResourceDX12(fsrMotionVectorsShared12->resource.get(), FFX_API_RESOURCE_STATE_COMMON);
+		dispatchDesc.exposure = ffxApiGetResourceDX12(nullptr, FFX_API_RESOURCE_STATE_COMMON);
+		dispatchDesc.reactive = ffxApiGetResourceDX12(a_reactiveMask ? fsrReactiveShared12->resource.get() : nullptr, FFX_API_RESOURCE_STATE_COMMON);
+		dispatchDesc.transparencyAndComposition = ffxApiGetResourceDX12(a_transparencyCompositionMask ? fsrTransparencyShared12->resource.get() : nullptr, FFX_API_RESOURCE_STATE_COMMON);
+		dispatchDesc.output = ffxApiGetResourceDX12(fsrOutputShared12->resource.get(), FFX_API_RESOURCE_STATE_COMMON);
+
+		dispatchDesc.jitterOffset.x = -jitter.x;
+		dispatchDesc.jitterOffset.y = -jitter.y;
+		dispatchDesc.motionVectorScale.x = renderSize.x;
+		dispatchDesc.motionVectorScale.y = renderSize.y;
+		dispatchDesc.renderSize.width = static_cast<uint32_t>(renderSize.x);
+		dispatchDesc.renderSize.height = static_cast<uint32_t>(renderSize.y);
+		dispatchDesc.upscaleSize.width = static_cast<uint32_t>(screenSize.x);
+		dispatchDesc.upscaleSize.height = static_cast<uint32_t>(screenSize.y);
+		dispatchDesc.enableSharpening = a_sharpness > 0.0f;
+		dispatchDesc.sharpness = a_sharpness;
+		dispatchDesc.frameTimeDelta = *globals::game::deltaTime * 1000.f;
+		dispatchDesc.preExposure = (std::max)(globals::state->preExposure, 1e-4f);
+		dispatchDesc.reset = globals::state->ShouldResetHistory();
+		dispatchDesc.cameraNear = *globals::game::cameraNear;
+		dispatchDesc.cameraFar = *globals::game::cameraFar;
+		dispatchDesc.cameraFovAngleVertical = Util::GetVerticalFOVRad();
+		dispatchDesc.viewSpaceToMetersFactor = 0.01428222656f;
+		dispatchDesc.flags = 0;
+
+		auto rc = ffx::Dispatch(fsr4Context, dispatchDesc);
+		if (rc != ffx::ReturnCode::Ok && fsrDispatchCrashLogged.First()) {
+			logger::critical("[FidelityFX] Failed to dispatch DX12 FSR upscaling (code={})!", static_cast<uint32_t>(rc));
+		}
+
+		upscaling.dx12SwapChain.EndUpscaleCommandList();
+
+		context->CopyResource(a_upscalingTexture, fsrOutputShared12->resource11);
+
+		if (state->frameAnnotations)
+			state->EndPerfEvent();
+		return;
+	}
+
+	auto& depthTexture = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 
 	if (state->frameAnnotations)
 		state->BeginPerfEvent("FSR Dispatch");
@@ -375,13 +651,7 @@ void FidelityFX::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_r
 	dispatchParameters.preExposure = globals::state->preExposure;
 	dispatchParameters.flags = 0;
 
-	__try {
-		if (ffxFsr3ContextDispatchUpscale(&fsrContext[0], &dispatchParameters) != FFX_OK)
-			logger::critical("[FidelityFX] Failed to dispatch upscaling!");
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		if (fsrDispatchCrashLogged.First())
-			logger::critical("[FidelityFX] FSR3 dispatch crashed - this may be caused by RenderDoc capture interfering with FSR operations. Try disabling RenderDoc capture.");
-	}
+	DispatchFSR3DX11(&fsrContext[0], &dispatchParameters, fsrDispatchCrashLogged);
 
 	if (state->frameAnnotations)
 		state->EndPerfEvent();

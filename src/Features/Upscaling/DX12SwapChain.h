@@ -63,8 +63,11 @@ class DX12SwapChain
 public:
 	winrt::com_ptr<ID3D12Device> d3d12Device;
 	winrt::com_ptr<ID3D12CommandQueue> commandQueue;
+	static constexpr UINT kMaxUpscaleInFlight = 3;
 	winrt::com_ptr<ID3D12CommandAllocator> commandAllocators[2];
 	winrt::com_ptr<ID3D12GraphicsCommandList4> commandLists[2];
+	winrt::com_ptr<ID3D12CommandAllocator> upscaleCommandAllocators[kMaxUpscaleInFlight];
+	winrt::com_ptr<ID3D12GraphicsCommandList4> upscaleCommandLists[kMaxUpscaleInFlight];
 
 	IDXGISwapChain4* swapChain;
 
@@ -89,6 +92,8 @@ public:
 	UINT64 fenceValue = 0;
 
 	UINT64 frameFenceValues[2] = { 0, 0 };
+	UINT64 upscaleFenceValues[kMaxUpscaleInFlight] = {};
+	UINT upscaleSlot = 0;
 
 	LARGE_INTEGER qpf;
 
@@ -97,9 +102,15 @@ public:
 	DXGISwapChainProxy* swapChainProxy = nullptr;
 
 	void CreateD3D12Device(IDXGIAdapter* a_adapter);
+	void CreateSharedFence();
 	void CreateSwapChain(IDXGIAdapter* adapter, DXGI_SWAP_CHAIN_DESC swapChainDesc);
 
 	void CreateInterop();
+	bool CreateHeadlessInterop(IDXGIAdapter* a_adapter, ID3D11Device* a_d3d11Device, ID3D11DeviceContext* a_d3d11Context);
+	bool HasD3D12Interop() const;
+	ID3D12GraphicsCommandList* BeginUpscaleCommandList();
+	void EndUpscaleCommandList();
+	void WaitForUpscaleIdle();
 	void RecreateWrappedResources(const DXGI_SWAP_CHAIN_DESC1& desc);
 
 	DXGISwapChainProxy* GetSwapChainProxy();
